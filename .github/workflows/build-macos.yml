@@ -11,12 +11,14 @@ permissions:
 
 jobs:
   build-macos:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
         with:
+          ref: 702407d0df8dd0656dd52f645793453a4b922601
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Python
         uses: actions/setup-python@v5
