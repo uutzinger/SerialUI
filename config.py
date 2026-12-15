@@ -6,7 +6,7 @@ import re
 from helpers.colors import color_names_sweet16 as COLORS
 ################################################################################################################################
 # Constants General
-VERSION                 = "1.5.9"                # this version
+VERSION                 = "1.5.10"               # this version
 AUTHOR                  = "Urs Utzinger"         # me
 DATE                    = "2026"                 # year of last update
 ################################################################################################################################
@@ -52,8 +52,6 @@ CACHE_FILE              = "wgpu_pipeline.cache"  # once GPU cache read and write
 ################################################################################################################################
 # Constants BLE
 # Medibrick
-DEFAULT_TARGET_DEVICE_NAME = "BLESerialDevice"  # The name of the BLE device to search for if its already connected  
-                                                # Program searches for all Nordic Serial UART service by default
 BLEPIN                  = "123456"              # Known pairing pin for Medibrick_BLE
 # UUIDs for the Nordic Serial UART service and characteristics
 SERVICE_UUID            = "6E400001-B5A3-F393-E0A9-E50E24DCCA9E"
@@ -61,8 +59,8 @@ RX_CHARACTERISTIC_UUID  = "6E400002-B5A3-F393-E0A9-E50E24DCCA9E"
 TX_CHARACTERISTIC_UUID  = "6E400003-B5A3-F393-E0A9-E50E24DCCA9E"
 # BLE Constants
 BLETIMEOUT              =  30                   # Timeout for BLE operations
-BLESCAN_SHORT           =   2                   # [s] short BLE discovery when switching to BLE view
-BLESCAN_LONG            =   5                   # [s] full BLE discovery when user clicks Scan
+BLESCAN_SHORT           =   2                   # [s] first-open BLE discovery before checking for NUS devices
+BLESCAN_LONG            =   6                   # [s] manual discovery and first-open limit if no NUS device appears
 ATT_HDR                 =   3                   # Attribute header length
 BLEMTUMAX               = 517                   # Maximum MTU size
 BLEMTUNORMAL            = 247                   # Normal MTU size

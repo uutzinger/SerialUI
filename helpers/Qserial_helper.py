@@ -824,11 +824,6 @@ class QSerial(QObject):
 
             # Not Connected
 
-            # Disable TX UI when disconnected
-            # Need to fix this because when BLE serial is open we can not just disable these two
-            # self.ui.lineEdit_Text.setEnabled(False)
-            # self.ui.pushButton_SendFile.setEnabled(False)
-
             self.ui.comboBoxDropDown_SerialPorts.blockSignals(True)
             if self.serialPort != "":
                 index = self.ui.comboBoxDropDown_SerialPorts.findText(self.serialPort)
@@ -857,10 +852,6 @@ class QSerial(QObject):
             self.ui.pushButton_ReceiverStartStop.setEnabled(True)
             self.ui.pushButton_ToggleDTR.setEnabled(True)
             self.ui.pushButton_ResetESP.setEnabled(True)
-
-            # Enable TX UI when connected
-            self.ui.lineEdit_Text.setEnabled(True)
-            self.ui.pushButton_SendFile.setEnabled(True)
 
             # Update Baud Rate
             self.serialBaudRate = baud if baud > 0 else self.defaultBaudRate

@@ -1193,13 +1193,7 @@ class mainWindow(QMainWindow):
 
         self.ui.stackedWidget_BLE_Serial.setCurrentIndex(1)
         if not self.ble.device_scan_requested:
-            self.ble.device_scan_requested = True
-            self.ble.scanDevicesRequest.emit(float(BLESCAN_SHORT))
-            self.ble.ui.pushButton_BLEScan.setEnabled(False)
-            self.ble.ui.pushButton_BLEConnect.setEnabled(False)
-            self.handle_log(logging.INFO,
-                f"[{self.instance_name[:15]:<15}]: BLE device auto-scan requested ({BLESCAN_SHORT:.1f}s)."
-            )
+            self.ble.request_scan(BLESCAN_SHORT)
         self.handle_log(logging.INFO,
             f"[{self.instance_name[:15]:<15}]: BLE."
         )
@@ -1816,6 +1810,12 @@ class mainWindow(QMainWindow):
                 f"[{self.instance_name[:15]:<15}]: Invalid value for history: {self.lineEdit_History.text()}"
             )
 
+    def update_transmit_controls(self) -> None:
+        """Keep shared transmit controls enabled while either transport is ready."""
+        ready = self.txrxReady_wired_to_serial or self.txrxReady_wired_to_ble
+        self.ui.lineEdit_Text.setEnabled(ready)
+        self.ui.pushButton_SendFile.setEnabled(ready)
+
     @pyqtSlot(bool)
     def update_sendreceive_targets_serial(self, ready: bool) -> None:
         """Update wiring of send/receive signals to serial worker"""
@@ -1869,6 +1869,8 @@ class mainWindow(QMainWindow):
                     f"[{self.instance_name[:15]:<15}]: Could not disconnect TX from Serial."
                 )
 
+        self.update_transmit_controls()
+
     @pyqtSlot(bool)
     def update_sendreceive_targets_ble(self, ready: bool) -> None:
         """Update wiring of send/receive signals to BLE worker"""
@@ -1919,6 +1921,8 @@ class mainWindow(QMainWindow):
                 self.handle_log(logging.ERROR, 
                     f"[{self.instance_name[:15]:<15}]: Could not disconnect TX from BLE."
                 )
+
+        self.update_transmit_controls()
 
     @pyqtSlot(int)
     def on_changeLoglevel(self, _index:int) -> None:
@@ -2124,17 +2128,13 @@ class mainWindow(QMainWindow):
             # We are neither plotting nor displaying data, therefore we want to stop the serial worker
             self.throughputStopRequest.emit()
             self.rxStopRequest.emit()
-            self.ui.lineEdit_Text.setEnabled(True)
-            self.ui.pushButton_SendFile.setEnabled(
-                self.txrxReady_wired_to_serial or self.txrxReady_wired_to_ble
-            )
+            self.update_transmit_controls()
             
         else:
             # We are plotting or monitoring data
             self.throughputStartRequest.emit()
             self.rxStartRequest.emit()
-            self.ui.lineEdit_Text.setEnabled(True)
-            self.ui.pushButton_SendFile.setEnabled(True)
+            self.update_transmit_controls()
 
 ############################################################################################################################################
 # Main 

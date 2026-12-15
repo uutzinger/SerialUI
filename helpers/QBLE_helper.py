@@ -16,8 +16,7 @@
 # ==============================================================================
 from config import (FLUSH_INTERVAL_MS,
                     BLEPIN, 
-                    BLESCAN_SHORT, BLESCAN_LONG,
-                    DEFAULT_TARGET_DEVICE_NAME,
+                    BLESCAN_SHORT, BLESCAN_LONG, BLETIMEOUT,
                     SERVICE_UUID, RX_CHARACTERISTIC_UUID, TX_CHARACTERISTIC_UUID,
                     USE_BLUETOOTHCTL, BLEMTUMAX, BLEMTUNORMAL, ATT_HDR, BLEMTUDEFAULT,
                     PROFILEME, DEBUGSERIAL, DEBUG_LEVEL,
@@ -36,6 +35,8 @@ import time
 import logging
 import textwrap
 import platform
+from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 from typing import Any
 import inspect
@@ -49,6 +50,7 @@ import asyncio
 # Bluetooth library
 from bleak import BleakClient, BleakScanner, BleakError
 from bleak.backends.device import BLEDevice
+from bleak.exc import BleakDBusError, BleakDeviceNotFoundError
 #
 # Custom Imports
 # ----------------------------------------
@@ -75,7 +77,26 @@ try:
 except NameError:
     def profile(func):                                                         # no-op when not profiling
         return func
-    
+
+
+@dataclass
+class _ScanResult:
+    device: BLEDevice
+    rssi: int
+    local_name: str | None
+    has_nus: bool
+
+def _record_advertisement(reports, device, advertisement):
+    address = device.address.casefold()
+    previous = reports.get(address)
+    has_nus = any(uuid.lower() == SERVICE_UUID.lower() for uuid in (advertisement.service_uuids or ()))
+    reports[address] = _ScanResult(
+        device=device,
+        rssi=advertisement.rssi,
+        local_name=advertisement.local_name or (previous.local_name if previous else None),
+        has_nus=has_nus or (previous is not None and previous.has_nus),
+    )
+
 ############################################################################################################################################
 #
 # QBLESerial interaction with Graphical User Interface
@@ -192,11 +213,12 @@ class QBLESerial(QObject):
 
         # self.isLogScrolling        = False                                   # keep track of log display scrolling
         # self.isTextScrolling       = False                                   # keep track of text display scrolling
-        self.device_backup         = ""                                        # keep track of previously connected device
 
         self.lastNumComputed       = time.perf_counter()                       # init throughput time calculation
         self.receiverIsRunning     = False                                     # BLE transceiver is not running
         self.device_scan_requested = False                                     # defer initial scan until BLE view is shown
+        self.device_operation      = None
+        self.device_connected      = False
 
         self.lastNumReceived       = 0
         self.lastNumSent           = 0
@@ -310,6 +332,7 @@ class QBLESerial(QObject):
         self.bleakWorker.throughputReady.connect(       self.on_throughputReady, type=ConnectionType.QueuedConnection) # connect display throughput status
         self.bleakWorker.deviceListReady.connect(       self.on_deviceListReady, type=ConnectionType.QueuedConnection) # connect new port list to its ready signal
         self.bleakWorker.scanFinished.connect(          self.on_scanFinished, type=ConnectionType.QueuedConnection)
+        self.bleakWorker.deviceRefreshed.connect(       self.on_deviceRefreshed, type=ConnectionType.QueuedConnection)
         self.bleakWorker.connectingSuccess.connect(     self.on_connectingSuccess, type=ConnectionType.QueuedConnection) # connect connecting status to BLE UI
         self.bleakWorker.disconnectingSuccess.connect(  self.on_disconnectingSuccess, type=ConnectionType.QueuedConnection) # connect disconnecting status to BLE UI
         self.bleakWorker.workerStateChanged.connect(    self.on_workerStateChanged, type=ConnectionType.QueuedConnection) # mirror serial worker state to serial UI
@@ -429,15 +452,26 @@ class QBLESerial(QObject):
 
     @pyqtSlot()
     def on_pushButton_BLEScan(self):
-        """
-        Update BLE device list
-        """
+        self.request_scan(BLESCAN_LONG)
+
+    def update_device_controls(self):
+        """Keep scan, connect, and device selection in sync with the current operation."""
+        idle = self.device_operation is None
+        self.ui.pushButton_BLEScan.setEnabled(idle)
+        self.ui.pushButton_BLEConnect.setText("Disconnect" if self.device_connected else "Connect")
+        self.ui.pushButton_BLEConnect.setEnabled(idle and (self.device_connected or bool(self.device)))
+        self.ui.comboBoxDropDown_Device.setEnabled(idle)
+
+    def request_scan(self, timeout):
+        if self.device_operation is not None:
+            return
+
         self.device_scan_requested = True
-        self.ui.pushButton_BLEScan.setEnabled(False)
-        self.ui.pushButton_BLEConnect.setEnabled(False)
-        self.scanDevicesRequest.emit(float(BLESCAN_LONG))
+        self.device_operation = "scan"
+        self.update_device_controls()
+        self.scanDevicesRequest.emit(float(timeout))
         self.logSignal.emit(logging.INFO, 
-            f"[{self.instance_name[:15]:<15}]: BLE device scan requested ({BLESCAN_LONG:.1f}s)."
+            f"[{self.instance_name[:15]:<15}]: BLE device scan requested ({timeout:.1f}s)."
         )
         self.ui.statusBar().showMessage('BLE device scan requested.', 2000)            
 
@@ -446,78 +480,57 @@ class QBLESerial(QObject):
         """
         Handle connect/disconnect requests.
         """
-        if self.ui.pushButton_BLEConnect.text() == "Connect":
+        if self.device_operation is not None:
+            return
+        if self.device_connected:
+            self.request_device_disconnect()
+        elif self.device:
+            self.device_operation = "connect"
+            self.update_device_controls()
+            self.connectDeviceRequest.emit(self.device, 10, False)
+            self.ui.statusBar().showMessage('BLE connection requested.', 2000)
 
-            if self.device:
-                self.connectDeviceRequest.emit(self.device, 10, False)
-                self.logSignal.emit(logging.INFO, 
-                    f"[{self.instance_name[:15]:<15}]: Attempting to connect to device."
-                )
-                self.ui.statusBar().showMessage('BLE connection requested.', 2000)
-
-            else:
-                self.logSignal.emit(logging.WARNING, 
-                    f"[{self.instance_name[:15]:<15}]: No device selected for connection."
-                )
-
-        elif self.ui.pushButton_BLEConnect.text() == "Disconnect":
-
-            if self.device:
-                self.disconnectDeviceRequest.emit()
-                self.logSignal.emit(logging.INFO, 
-                    f"[{self.instance_name[:15]:<15}]: Attempting to disconnect from device."
-                )
-                self.ui.statusBar().showMessage('BLE disconnection requested.', 2000)
-            else:
-                self.logSignal.emit(logging.WARNING, 
-                    f"[{self.instance_name[:15]:<15}]: No device selected for disconnection."
-                )
-
-        else:
-            self.logSignal.emit(logging.ERROR, 
-                    f"[{self.instance_name[:15]:<15}]: User interface Connect button is labeled incorrectly."
-            )
+    def request_device_disconnect(self):
+        self.device_operation = "disconnect"
+        self.update_device_controls()
+        self.disconnectDeviceRequest.emit()
+        self.ui.statusBar().showMessage('BLE disconnection requested.', 2000)
 
     @pyqtSlot()
     def on_comboBoxDropDown_BLEDevices(self): 
         "user selected a different BLE device from the drop down list"
 
-        # disconnect current device
-        self.disconnectDeviceRequest.emit()
-        if self.device:
-            self.logSignal.emit(logging.INFO, f"[{self.instance_name[:15]:<15}]: BLE devices disconnect requested {getattr(self.device, 'name', '')}")
-        else:
-            self.logSignal.emit(logging.INFO, f"[{self.instance_name[:15]:<15}]: BLE devices disconnect requested")
-        self.ui.statusBar().showMessage('BLE device disconnect requested.', 2000)
+        if self.device_operation is not None:
+            return
+        if self.device_connected:
+            self.request_device_disconnect()
+            return
 
-        # prepare UI for new selection
-        index=self.ui.comboBoxDropDown_Device.currentIndex()
-        if index >= 0:
-            self.device = self.ui.comboBoxDropDown_Device.itemData(index)      # BLE device from BLEAK scanner
+        self.update_selected_device()
+
+    def update_selected_device(self):
+        devices = self.ui.comboBoxDropDown_Device
+        self.device = devices.itemData(devices.currentIndex())
+        if self.device:
             self.logSignal.emit(logging.INFO, 
                 f"[{self.instance_name[:15]:<15}]: Selected device: {self.device.name}, Address: {self.device.address}"
             )
-            self.ui.pushButton_BLEConnect.setEnabled(True)                     # will want to connect
             if self.hasBluetoothctl: 
                 self.ui.pushButton_BLEPair.setEnabled(True)                    # uses bluetoothctl
                 self.ui.pushButton_BLETrust.setEnabled(True)                   # uses bluetoothctl
                 self.ui.pushButton_BLEStatus.setEnabled(True)                  # uses bluetoothctl
-            self.ui.pushButton_SendFile.setEnabled(False)                      # its not yet connected
             self.ui.pushButton_BLEPair.setText("Pair")
-            self.ui.pushButton_BLEConnect.setText("Connect")
             self.ui.pushButton_BLETrust.setText("Trust")
             self.ui.statusBar().showMessage(f'BLE device {self.device.name} selected.', 2000)
         else:
             self.logSignal.emit(logging.WARNING, 
                 f"[{self.instance_name[:15]:<15}]: No devices found"
             )
-            self.ui.pushButton_BLEConnect.setEnabled(False)
             if self.hasBluetoothctl: 
                 self.ui.pushButton_BLEPair.setEnabled(False)
                 self.ui.pushButton_BLETrust.setEnabled(False)
                 self.ui.pushButton_BLEStatus.setEnabled(False)
-            self.ui.pushButton_SendFile.setEnabled(False)
-            self.ui.pushButton_BLEScan.setEnabled(True)
+        self.update_device_controls()
 
     @pyqtSlot()
     def on_comboBoxDropDown_LineTermination(self):
@@ -661,7 +674,9 @@ class QBLESerial(QObject):
     @pyqtSlot()
     def on_scanFinished(self):
         """Allow another scan after success, failure, or cancellation."""
-        self.ui.pushButton_BLEScan.setEnabled(True)
+        if self.device_operation == "scan":
+            self.device_operation = None
+        self.update_device_controls()
 
     @pyqtSlot(list)
     def on_deviceListReady(self, devices:list):
@@ -681,10 +696,16 @@ class QBLESerial(QObject):
         selected_address = getattr(selectedDevice, "address", None)
         current_address = getattr(self.device, "address", None)
 
+        if self.device_connected and self.device and all(
+            device.address != current_address for device in devices
+        ):
+            devices = [*devices, self.device]
+
         self.ui.comboBoxDropDown_Device.blockSignals(True)
         self.ui.comboBoxDropDown_Device.clear()
         for device in devices:
-            self.ui.comboBoxDropDown_Device.addItem(f"{device.name} ({device.address})", device)
+            name = device.name or "Unnamed BLE device"
+            self.ui.comboBoxDropDown_Device.addItem(f"{name} ({device.address})", device)
         
         # search for previous device and select it
         index_to_select = -1
@@ -706,13 +727,10 @@ class QBLESerial(QObject):
 
         if index_to_select != -1:
             self.ui.comboBoxDropDown_Device.setCurrentIndex(index_to_select)
-            # ensure internal state reflects selection even if signals were blocked
-            self.device = self.ui.comboBoxDropDown_Device.itemData(index_to_select)
 
+        self.device = self.ui.comboBoxDropDown_Device.itemData(index_to_select)
         self.ui.comboBoxDropDown_Device.blockSignals(False)
-
-        if len(devices) > 0:
-            self.ui.pushButton_BLEConnect.setEnabled(True)
+        self.update_device_controls()
 
         self.logSignal.emit(logging.INFO, 
             f"[{self.instance_name[:15]:<15}]: Device list updated."
@@ -1114,20 +1132,30 @@ class QBLESerial(QObject):
     # BLEAK SUCCESS
     # ----------------------------------------
 
+    @pyqtSlot(object)
+    def on_deviceRefreshed(self, device):
+        """Keep the selected entry aligned with the device that connected."""
+        self.device = device
+        devices = self.ui.comboBoxDropDown_Device
+        index = devices.currentIndex()
+        if index >= 0:
+            name = device.name or "Unnamed BLE device"
+            devices.setItemText(index, f"{name} ({device.address})")
+            devices.setItemData(index, device)
+
     @pyqtSlot(bool)
     def on_connectingSuccess(self, success):
         """pickup wether device connection was successful"""
+        if self.device_operation == "connect":
+            self.device_operation = None
+        self.device_connected = success
         self.device_info["connected"] = success
+        self.update_device_controls()
 
         # Inform main to (un)wire send targets for BLE
         self.txrxReadyChanged.emit(bool(success))
 
         if success:
-            self.ui.pushButton_SendFile.setEnabled(True)
-            self.ui.lineEdit_Text.setEnabled(True)
-            self.ui.pushButton_BLEConnect.setEnabled(True)
-            self.ui.pushButton_BLEConnect.setText("Disconnect")
-
             # Push current BLE EOL selection to worker so parsing starts correctly
             label = self.ui.comboBoxDropDown_LineTermination_BLE.currentText()
             term  = EOL_DICT.get(label, self.textLineTerminator)
@@ -1136,16 +1164,8 @@ class QBLESerial(QObject):
             self.textLineTerminator = term
             self.changeLineTerminationRequest.emit(term)
 
-        else:
-            self.ui.pushButton_SendFile.setEnabled(False)
-            self.ui.lineEdit_Text.setEnabled(False)
-            self.ui.pushButton_BLEConnect.setEnabled(True)
-            self.ui.pushButton_BLEConnect.setText("Connect")
-
-        # self.receiverIsRunning  = success
-
         self.logSignal.emit(logging.INFO, 
-            f"[{self.instance_name[:15]:<15}]: Device {self.device.name} connection: {'successful' if success else 'failed'}"
+            f"[{self.instance_name[:15]:<15}]: BLE connection: {'successful' if success else 'failed'}"
         )
 
         self.ui.statusBar().showMessage(f'BLE device connection: {"successful" if success else "failed"}', 2000)
@@ -1153,23 +1173,32 @@ class QBLESerial(QObject):
     @pyqtSlot(bool)
     def on_disconnectingSuccess(self, success):
         """pickup wether device disconnection was successful"""
-        self.device_info["connected"] = not(success)
+        requested = self.device_operation == "disconnect"
+        if requested:
+            self.device_operation = None
+        self.device_connected = not success
+        self.device_info["connected"] = not success
 
         # Inform main to (un)wire send targets for BLE
         self.txrxReadyChanged.emit(not success)
 
-        self.ui.pushButton_SendFile.setEnabled(False)
-        self.ui.lineEdit_Text.setEnabled(False)
-        self.ui.pushButton_BLEConnect.setEnabled(True)
-        self.ui.pushButton_BLEConnect.setText("Connect")
-
         self.logSignal.emit(logging.INFO, 
-            f"[{self.instance_name[:15]:<15}]: Device {self.device.name} disconnection: {'successful' if success else 'failed'}"
+            f"[{self.instance_name[:15]:<15}]: BLE disconnection: {'successful' if success else 'failed'}"
         )
 
-        self.receiverIsRunning  = False
-
-        self.ui.statusBar().showMessage('BLE device  disconnected.', 2000)
+        if success:
+            self.receiverIsRunning = False
+            if requested:
+                devices = self.ui.comboBoxDropDown_Device
+                if devices.itemData(devices.currentIndex()) != self.device:
+                    self.update_selected_device()
+        elif requested:
+            devices = self.ui.comboBoxDropDown_Device
+            devices.blockSignals(True)
+            devices.setCurrentIndex(devices.findData(self.device))
+            devices.blockSignals(False)
+        self.update_device_controls()
+        self.ui.statusBar().showMessage(f'BLE disconnection: {"successful" if success else "failed"}', 2000)
 
     def disconnect_before_shutdown(self, timeout_ms: int = 5000) -> bool:
         """
@@ -1189,18 +1218,11 @@ class QBLESerial(QObject):
         except Exception:
             pass
 
-        button_connected = False
-        try:
-            button_connected = (self.ui.pushButton_BLEConnect.text() == "Disconnect")
-        except Exception:
-            pass
-
         client = getattr(bleakWorker, "client", None)
         needs_disconnect = any((
-            button_connected,
+            self.device_connected,
             bool(client is not None),
             bool(getattr(bleakWorker, "disconnecting", False)),
-            bool(self.device_info.get("connected", False)),
             bool(self.receiverIsRunning),
         ))
         if not needs_disconnect:
@@ -1523,6 +1545,7 @@ class BleakWorker(QObject):
     logSignal            = pyqtSignal(int, str)  
     deviceListReady      = pyqtSignal(list)
     scanFinished         = pyqtSignal()
+    deviceRefreshed      = pyqtSignal(object)
     connectingSuccess    = pyqtSignal(bool)
     disconnectingSuccess = pyqtSignal(bool)
     receivedLines        = pyqtSignal(list)
@@ -1549,17 +1572,16 @@ class BleakWorker(QObject):
         self.eol =  EOL_DEFAULT_BYTES
         self.client = None
         self.device = None
-        self.device_backup = None
         self.services = None
         self.bytes_received = 0
         self.bytes_sent = 0
         self.bufferIn = bytearray()
 
-        self.timeout = 0
         self.reconnect = False
+        self.connecting = False
+        self.disconnecting = False
         self.awaitingReconnection  = False
 
-        self.NSUdevices = []
         self.mtu = 23
         self.BLEpayloadSize = 20
 
@@ -1921,7 +1943,7 @@ class BleakWorker(QObject):
                 self.notification_state = self.NOTIFY_STOPPED
                 self._set_receiver_running(False)
                 self.logSignal.emit(logging.ERROR, 
-                    f"[{self.instance_name[:15]:<15}]: Transceiver not started: {exc}"
+                    f"[{self.instance_name[:15]:<15}]: BLE notification subscription failed: {type(exc).__name__}: {exc}"
                 )
             else:
                 self.notification_state = self.NOTIFY_STARTED
@@ -1937,6 +1959,9 @@ class BleakWorker(QObject):
     async def _startTransceiver(self, client=None, char_tx=None):
         client = client or self.client
         char_tx = char_tx or self.char_tx
+        self.logSignal.emit(logging.INFO,
+            f"[{self.instance_name[:15]:<15}]: Subscribing to BLE notifications."
+        )
         await client.start_notify(char_tx, self._handle_data)
 
     def stop_transceiver(self):
@@ -2061,11 +2086,20 @@ class BleakWorker(QObject):
     # BLEAK Device Scan
     # ----------------------------------------
 
+    def _schedule_device_operation(self, operation, on_failure):
+        try:
+            self.schedule(operation)
+        except RuntimeError as error:
+            operation.close()
+            self.logSignal.emit(logging.ERROR, f"Could not start BLE operation: {error}")
+            on_failure()
+
     def start_scan(self, timeout: float = BLESCAN_LONG):
-        self.schedule(self._scanDevices(timeout=float(timeout)))
+        self._schedule_device_operation(self._scanDevices(timeout=float(timeout)), self.scanFinished.emit)
 
     async def _scanDevices(self, timeout: float = BLESCAN_LONG):
-        """Scan for BLE devices offering the Nordic UART Service."""
+        """Collect NUS advertisements and scan responses in one active scan."""
+        reports: dict[str, _ScanResult] = {}
 
         try:
             if PROFILEME:
@@ -2075,247 +2109,235 @@ class BleakWorker(QObject):
                 self.logSignal.emit(logging.INFO,
                     f"[{self.instance_name[:15]:<15}]: Scanning for BLE devices ({timeout:.1f}s)."
                 )
-                devices = await BleakScanner.discover(timeout=float(timeout), return_adv=True)
-            except Exception as e:
+                async with BleakScanner(
+                    detection_callback=partial(_record_advertisement, reports), scanning_mode="active",
+                ):
+                    await asyncio.sleep(timeout)
+                    if timeout == BLESCAN_SHORT and not any(report.has_nus for report in reports.values()):
+                        self.logSignal.emit(logging.INFO,
+                            f"[{self.instance_name[:15]:<15}]: No BLE serial device yet. Continuing scan to {BLESCAN_LONG:.1f}s."
+                        )
+                        await asyncio.sleep(BLESCAN_LONG - timeout)
+            except Exception as error:
                 self.logSignal.emit(logging.ERROR,
                     f"[{self.instance_name[:15]:<15}]: BLE scan failed. Check that your Bluetooth "
-                    f"adapter is connected and turned on, then try Scan again. Details: {e}"
+                    f"adapter is connected and turned on, then try Scan again. Details: {error}"
                 )
                 return
 
-            if not devices:
+            devices = []
+            for report in reports.values():
+                if not report.has_nus:
+                    continue
+                device = report.device
+                if report.local_name:
+                    device.name = report.local_name
+                devices.append(device)
                 self.logSignal.emit(logging.INFO,
-                    f"[{self.instance_name[:15]:<15}]: No devices found."
+                    f"[{self.instance_name[:15]:<15}]: Found BLE serial device: "
+                    f"{device.name or 'Unnamed BLE device'} ({device.address}) RSSI: {report.rssi} dBm"
                 )
 
-            self.NSUdevices = []
-            seen_addresses = set()
-            known_addresses = {
-                getattr(self.device, "address", None),
-                getattr(self.device_backup, "address", None),
-            }
-            known_addresses = {address for address in known_addresses if address}
-            known_names = {
-                getattr(self.device, "name", None),
-                getattr(self.device_backup, "name", None),
-                DEFAULT_TARGET_DEVICE_NAME,
-            }
-            known_names = {name.strip() for name in known_names if isinstance(name, str) and name.strip()}
-            for device, adv in devices.values():
-                self.logSignal.emit(logging.INFO,
-                    f"[{self.instance_name[:15]:<15}]: Found device: {device.name} ({device.address}) RSSI: {adv.rssi} dBm"
-                )
-                suids = adv.service_uuids or ()
-                service_match = any(service_uuid.lower() == SERVICE_UUID.lower() for service_uuid in suids)
-                name_match = bool(device.name and device.name.strip() in known_names)
-                address_match = bool(device.address and device.address in known_addresses)
-
-                if service_match or name_match or address_match:
-                    if device.address not in seen_addresses:
-                        self.NSUdevices.append(device)
-                        seen_addresses.add(device.address)
-                    if not service_match and (name_match or address_match):
-                        self.logSignal.emit(logging.INFO,
-                            f"[{self.instance_name[:15]:<15}]: Keeping known BLE device without advertised NUS UUID: {device.name} ({device.address})"
-                        )
-
-            if not self.NSUdevices:
-                self.logSignal.emit(logging.INFO,
-                    f"[{self.instance_name[:15]:<15}]: Scan complete. No matching devices found."
-                )
-            else:
-                self.logSignal.emit(logging.INFO,
-                    f"[{self.instance_name[:15]:<15}]: Scan complete."
-                )
-            self.deviceListReady.emit(self.NSUdevices)
+            summary = "Scan complete." if devices else "Scan complete. No matching devices found."
+            self.logSignal.emit(logging.INFO, f"[{self.instance_name[:15]:<15}]: {summary}")
+            self.deviceListReady.emit(devices)
 
             if PROFILEME:
                 toc = time.perf_counter()
-                self.mtoc_on_scanDevices = max((toc - tic), self.mtoc_on_scanDevices) # End performance tracking
+                self.mtoc_on_scanDevices = max(toc - tic, self.mtoc_on_scanDevices)
         finally:
             self.scanFinished.emit()
 
     # BLEAK Device Connect
     # ----------------------------------------
 
-    # def select_device(self, mac: str):
-    #     """Select a device from the scanned devices by MAC."""
-    #     for dev in self.NSUdevices:
-    #         if dev.address == mac:
-    #             self.device = dev
-    #             self.logSignal.emit(logging.INFO, 
-    #                 f"[{self.instance_name[:15]:<15}]: Device selected: {dev.name} ({dev.address})"
-    #             )
-    #             return
-    #     self.logSignal.emit(logging.WARNING, 
-    #         f"[{self.instance_name[:15]:<15}]: No device found with MAC {mac}"
-    #     )
-
     def connect_device(self, device: BLEDevice, timeout: int, reconnect: bool):
-        self.schedule(self._connectDevice(device=device, timeout=float(timeout), reconnect=reconnect))
-
-    async def _rescan_for_device(self, name: str, address: str, timeout: float = 3.0):
-        """
-        Rescan briefly to refresh BlueZ device object (handles RPA changes).
-        This addresses issues when privacy settings are turned on for some devices.
-        """
-        try:
-            results = await BleakScanner.discover(timeout=timeout, return_adv=True)
-        except Exception:
-            return None
-        # Prefer address match
-        if address:
-            for dev, adv in results.values():
-                if dev.address == address:
-                    return dev
-        # Fallback name match
-        if name:
-            for dev, adv in results.values():
-                if dev.name == name:
-                    return dev
-        return None
-    
-    async def _connectDevice(self, device: BLEDevice, timeout: float, reconnect: bool):
-        """
-        handle the connection request to a BLE device.
-
-        Parameters:
-            device (BLEDevice): The device to connect to.
-            timeout (int): Connection timeout in seconds.
-            reconnect (bool): Whether to reconnect on disconnection.
-        """
-
-        if PROFILEME: 
-            tic = time.perf_counter()
-
-        self.device = device
-        self.timeout = timeout
-        self.reconnect = reconnect
-
-        self.logSignal.emit(logging.INFO, 
-            f"[{self.instance_name[:15]:<15}]: Connecting to device: {device.name} ({device.address})"
+        self._schedule_device_operation(
+            self._connectDevice(device=device, timeout=float(timeout), reconnect=reconnect),
+            lambda: self.connectingSuccess.emit(False),
         )
 
-        if self.device is not None:
-            self.client = BleakClient(
-                self.device, 
-                disconnected_callback=self._handle_disconnected, 
-                timeout=self.timeout
-            )
+
+    async def _rescan_for_device(self, selected: BLEDevice):
+        reports: dict[str, _ScanResult] = {}
+        async with BleakScanner(
+            detection_callback=partial(_record_advertisement, reports), scanning_mode="active",
+        ):
+            await asyncio.sleep(3)
+
+        exact = reports.get(selected.address.casefold())
+        if exact:
+            exact.device.name = exact.local_name or selected.name or exact.device.name
+            return exact.device
+
+        matches = [
+            report for report in reports.values()
+            if report.has_nus and selected.name and report.local_name == selected.name
+        ]
+        if len(matches) > 1:
+            raise BleakError(f"Multiple BLE serial devices advertise as {selected.name}. Scan and select the intended device.")
+        if not matches:
+            raise BleakError(f"The selected BLE device ({selected.address}) was not found. Scan and select it again.")
+        match = matches[0]
+        match.device.name = match.local_name
+        return match.device
+
+    @staticmethod
+    def _is_transient_connect_error(error):
+        if isinstance(error, (asyncio.TimeoutError, TimeoutError, ConnectionResetError, BleakDeviceNotFoundError)):
+            return True
+        if isinstance(error, BleakDBusError):
+            if error.dbus_error in {
+                "org.freedesktop.DBus.Error.UnknownObject",
+                "org.bluez.Error.InProgress",
+                "org.bluez.Error.ConnectionAttemptFailed",
+            }:
+                return True
+            return error.dbus_error == "org.bluez.Error.Failed" and (error.dbus_error_details or "").lower() in {
+                "le-connection-abort-by-local",
+                "le-connection-timeout",
+                "connection timed out",
+                "connection failed to be established",
+            }
+        message = str(error).lower()
+        return (
+            isinstance(error, BleakError) and "device" in message and "not found" in message
+            and "authentication" not in message and "security" not in message
+        )
+
+    async def _connectDevice(self, device: BLEDevice, timeout: float, reconnect: bool):
+        """Try the selected device, with one refresh and retry for transient errors."""
+        tic = time.perf_counter() if PROFILEME else None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + BLETIMEOUT
+        # Leave part of the overall budget for disconnecting a partially opened link.
+        attempt_deadline = deadline - min(2, BLETIMEOUT / 5)
+        self.reconnect = reconnect
+        self.connecting = True
+        success = False
+        try:
+            if self.client is not None:
+                await self._close_failed_client(attempt_deadline)
             try:
-                await self.client.connect(timeout=self.timeout)
-                # acquire services and MTU after connection
-                self.services = getattr(self.client, "services", None)
-                if self.client._backend.__class__.__name__ == "BleakClientBlueZDBus":
-                    # try MTU negotiation if available
-                    acquire = getattr(self.client._backend, "_acquire_mtu", None)
-                    if callable(acquire):
-                        try:
-                            await acquire()
-                        except Exception:
-                            pass
-                self.mtu = getattr(self.client, "mtu_size", None)
-                if isinstance(self.mtu, int) and (self.mtu > ATT_HDR) and (self.mtu <= BLEMTUMAX):
-                    self.BLEpayloadSize = self.mtu - ATT_HDR
-                else:
-                    self.mtu = BLEMTUDEFAULT 
-                    self.BLEpayloadSize = BLEMTUDEFAULT  - ATT_HDR
-
-                service = self.services.get_service(SERVICE_UUID) if self.services else None
-                if not service:
-                    raise BleakError("Target service not found after connect")
-                self.char_tx = service.get_characteristic(TX_CHARACTERISTIC_UUID)
-                self.char_rx = service.get_characteristic(RX_CHARACTERISTIC_UUID)
-
-                self._reset_notification_state(preserve_wanted=True)
-                self.connectingSuccess.emit(True) 
-                self.logSignal.emit(logging.INFO, 
-                    f"[{self.instance_name[:15]:<15}]: Connected to {self.device.name} "
-                    f"MTU={self.mtu}, payload={self.BLEpayloadSize}"
+                await self._connect_client(device, timeout, attempt_deadline)
+            except Exception as error:
+                if not self._is_transient_connect_error(error) or loop.time() >= attempt_deadline:
+                    raise
+                self.logSignal.emit(logging.WARNING,
+                    f"[{self.instance_name[:15]:<15}]: BLE connection attempt failed: "
+                    f"{type(error).__name__}: {error}. Rescanning for one retry."
                 )
+                await self._close_failed_client(attempt_deadline)
+                refreshed = await asyncio.wait_for(
+                    self._rescan_for_device(device), min(5, attempt_deadline - loop.time()),
+                )
+                self.logSignal.emit(logging.INFO,
+                    f"[{self.instance_name[:15]:<15}]: Retrying BLE connection to {refreshed.address}."
+                )
+                await self._connect_client(refreshed, timeout, attempt_deadline)
+                self.deviceRefreshed.emit(refreshed)
 
-            except BleakError as e1:
-                msg = str(e1).lower()
-                if "not found" in msg and "device" in msg:
-                    # Retry once: Rescan to rebuild BlueZ device object
-                    self.logSignal.emit(logging.WARNING,
-                        f"[{self.instance_name[:15]:<15}]: Device path missing, rescanning for {device.name}..."
-                    )
-                    refreshed = await self._rescan_for_device(device.name, device.address, timeout=3.0)
-                    if refreshed:
-                        self.device = refreshed
-                        try:
-                            self.client = BleakClient(
-                                refreshed,
-                                disconnected_callback=self._handle_disconnected,
-                                timeout=self.timeout
-                            )
-                            await self.client.connect(timeout=self.timeout)
-                            self.services = getattr(self.client, "services", None)
+            self._reset_notification_state(preserve_wanted=True)
+            success = True
+        except Exception as error:
+            message = str(error).lower()
+            hint = " Check pairing and authentication." if any(
+                word in message for word in ("authentication", "security", "notauthorized")
+            ) else ""
+            self.logSignal.emit(logging.ERROR,
+                f"[{self.instance_name[:15]:<15}]: BLE connection failed: {type(error).__name__}: {error}.{hint}"
+            )
+        finally:
+            try:
+                if not success:
+                    await self._close_failed_client(deadline)
+            except Exception as error:
+                self.logSignal.emit(logging.WARNING,
+                    f"[{self.instance_name[:15]:<15}]: Could not close failed BLE connection: {error}"
+                )
+            finally:
+                self.connecting = False
+                self.connectingSuccess.emit(success)
+                if PROFILEME:
+                    toc = time.perf_counter()
+                    self.mtoc_on_connectDevice = max(toc - tic, self.mtoc_on_connectDevice)
 
-                            if self.client._backend.__class__.__name__ == "BleakClientBlueZDBus":
-                                acquire = getattr(self.client._backend, "_acquire_mtu", None)
-                                if callable(acquire):
-                                    try: 
-                                        await acquire()
-                                    except Exception: 
-                                        pass
-                            self.mtu = getattr(self.client, "mtu_size", None)
-                            if isinstance(self.mtu, int) and (self.mtu > ATT_HDR) and (self.mtu <= BLEMTUMAX):
-                                self.BLEpayloadSize = self.mtu - ATT_HDR
-                            else:
-                                self.mtu = BLEMTUDEFAULT
-                                self.BLEpayloadSize = BLEMTUDEFAULT - ATT_HDR
+    async def _close_failed_client(self, deadline):
+        self.services = self.char_tx = self.char_rx = None
+        if self.client is not None and self.client.is_connected:
+            remaining = min(2, deadline - asyncio.get_running_loop().time())
+            try:
+                await asyncio.wait_for(self.client.disconnect(), remaining)
+            except Exception:
+                if self.client.is_connected:
+                    raise
+            if self.client.is_connected:
+                raise BleakError("The previous BLE client is still connected after cleanup")
+        self.client = None
 
-                            service = self.services.get_service(SERVICE_UUID) if self.services else None
-                            if not service:
-                                raise BleakError("Target service not found after rescan connect")
-                            self.char_tx = service.get_characteristic(TX_CHARACTERISTIC_UUID)
-                            self.char_rx = service.get_characteristic(RX_CHARACTERISTIC_UUID)
+    async def _connect_client(self, device: BLEDevice, timeout: float, deadline: float):
+        loop = asyncio.get_running_loop()
+        remaining = min(timeout, deadline - loop.time())
+        if remaining <= 0:
+            raise asyncio.TimeoutError("BLE connection deadline expired")
 
-                            self._reset_notification_state(preserve_wanted=True)
-                            self.connectingSuccess.emit(True)
-                            self.logSignal.emit(logging.INFO,
-                                f"[{self.instance_name[:15]:<15}]: Connected after rescan MTU={self.mtu}, payload={self.BLEpayloadSize}"
-                            )
-                            return
-                        
-                        except Exception as e2:
-                            self.logSignal.emit(logging.ERROR,
-                                f"[{self.instance_name[:15]:<15}]: Rescan connect failed: {e2}"
-                            )
-                    else:
-                        self.logSignal.emit(logging.ERROR,
-                            f"[{self.instance_name[:15]:<15}]: Rescan did not find device again."
-                        )
-                else:
-                    if "authentication" in msg or "security" in msg:
-                        self.logSignal.emit(logging.ERROR,
-                            f"[{self.instance_name[:15]:<15}]: Connection needs pairing/auth ({e1})."
-                        )
-                    else:
-                        self.logSignal.emit(logging.ERROR,
-                            f"[{self.instance_name[:15]:<15}]: Connection error: {e1}"
-                        )
-                self.connectingSuccess.emit(False)
-                self.char_tx = None
-                self.char_rx = None
-                self.client = None
-                
-        else:
-            self.logSignal.emit(logging.WARNING, 
-                f"[{self.instance_name[:15]:<15}]: No device selected. Please select a device from the scan results."
+        self.device = device
+        self.logSignal.emit(logging.INFO,
+            f"[{self.instance_name[:15]:<15}]: Connecting to {device.name or 'unnamed device'} ({device.address}) "
+            "and resolving GATT services."
+        )
+        client = BleakClient(device, disconnected_callback=self._handle_disconnected, timeout=remaining)
+        self.client = client
+        await asyncio.wait_for(client.connect(timeout=remaining), remaining)
+        if not client.is_connected:
+            raise ConnectionResetError("BLE link closed during service discovery")
+
+        self.services = client.services
+        service = self.services.get_service(SERVICE_UUID) if self.services else None
+        if not service:
+            raise BleakError("The connected device does not provide the Nordic UART Service")
+        self.char_tx = service.get_characteristic(TX_CHARACTERISTIC_UUID)
+        self.char_rx = service.get_characteristic(RX_CHARACTERISTIC_UUID)
+        if self.char_tx is None or self.char_rx is None:
+            raise BleakError("The Nordic UART Service is missing its transmit or receive characteristic")
+
+        self.logSignal.emit(logging.INFO,
+            f"[{self.instance_name[:15]:<15}]: BLE link established and Nordic UART Service resolved."
+        )
+        await self._configure_mtu(client, deadline)
+        if not client.is_connected:
+            raise ConnectionResetError("BLE link closed during MTU setup")
+
+    async def _configure_mtu(self, client, deadline):
+        mtu = None
+        try:
+            backend = client._backend
+            if backend.__class__.__name__ == "BleakClientBlueZDBus":
+                acquire = getattr(backend, "_acquire_mtu", None)
+                if callable(acquire):
+                    remaining = min(1, deadline - asyncio.get_running_loop().time())
+                    await asyncio.wait_for(acquire(), remaining)
+            mtu = client.mtu_size
+        except Exception as error:
+            self.logSignal.emit(logging.WARNING,
+                f"[{self.instance_name[:15]:<15}]: BLE MTU setup failed: {type(error).__name__}: {error}. "
+                f"Using the default MTU of {BLEMTUDEFAULT}."
             )
 
-        if PROFILEME:
-            toc = time.perf_counter()
-            self.mtoc_on_connectDevice = max((toc - tic), self.mtoc_on_connectDevice)
+        self.mtu = mtu if isinstance(mtu, int) and ATT_HDR < mtu <= BLEMTUMAX else BLEMTUDEFAULT
+        self.BLEpayloadSize = self.mtu - ATT_HDR
+        self.logSignal.emit(logging.INFO,
+            f"[{self.instance_name[:15]:<15}]: BLE MTU={self.mtu}, payload={self.BLEpayloadSize}."
+        )
 
     def _handle_disconnected(self, client):
         """
         Callback when the BLE device is unexpectedly disconnected.
         Starts a background task to handle reconnection.
         """
+        if client is not self.client or self.connecting or self.disconnecting:
+            return
+
         self.logSignal.emit(logging.WARNING, 
             f"[{self.instance_name[:15]:<15}]: Device disconnected: {self.device.name} ({self.device.address})"
         )
@@ -2421,7 +2443,9 @@ class BleakWorker(QObject):
     # ----------------------------------------
 
     def disconnect_device(self):
-        self.schedule(self._disconnectDevice())
+        self._schedule_device_operation(
+            self._disconnectDevice(), lambda: self.disconnectingSuccess.emit(False),
+        )
 
     async def _disconnectDevice(self):
         """
@@ -2438,36 +2462,38 @@ class BleakWorker(QObject):
             self.logSignal.emit(logging.WARNING, 
                 f"[{self.instance_name[:15]:<15}]: No active connection to disconnect."
             )
-            self.disconnectingSuccess.emit(False)
+            self.disconnectingSuccess.emit(True)
             return
 
-        if getattr(self, "disconnecting", False):
+        if self.disconnecting:
             self.logSignal.emit(logging.WARNING, 
                 f"[{self.instance_name[:15]:<15}]: Disconnection already in progress."
             )
             return
 
         self.disconnecting = True                                              # Set disconnection flag
+        client = self.client
+        success = False
         try:
-            await self.client.disconnect()
+            await client.disconnect()
             self.logSignal.emit(logging.INFO, 
                 f"[{self.instance_name[:15]:<15}]: Disconnected from device: {self.device.name} ({self.device.address})"
             )
-            # Reset client 
-            self.client = None
-            self.device = None
-            self.services = None
-            self.char_rx = None
-            self.char_tx = None
-            # Emit success signal
-            self.disconnectingSuccess.emit(True)
+            success = True
         except Exception as e:
             self.logSignal.emit(logging.ERROR, 
                 f"[{self.instance_name[:15]:<15}]: Error during disconnection: {e}"
             )
-            self.disconnectingSuccess.emit(False)
+            success = not client.is_connected
         finally:
+            if success:
+                self.client = None
+                self.device = None
+                self.services = None
+                self.char_rx = None
+                self.char_tx = None
             self.disconnecting = False                                         # Reset disconnection flag
+            self.disconnectingSuccess.emit(success)
 
         if PROFILEME:
             toc = time.perf_counter()
